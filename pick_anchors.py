@@ -15,10 +15,16 @@ What makes a good anchor
     many other fields share causes false matches. Rarer inside the dump = better;
   * integer flag. Bool flags only occupy 1 byte, so their 4-byte read picks up neighbouring
     bytes - they rarely stay identical across versions and drop out on their own.
+  * NOT text: string flags (FString) are read as int too, and when their default text never changes
+    they look "stable" (e.g. 1635214706 is just the characters "rewa"). Values whose four bytes are
+    all printable ASCII are therefore dropped (use --keep-text-like to see them).
+  * the suggestion picks at most 4 flags (the dumper's limit) from different name families, so flags
+    that belong to one feature - and tend to change together - are not all chosen.
 """
 import argparse
 import glob
 import json
+import re
 import sys
 from collections import Counter
 
@@ -33,12 +39,25 @@ def load(path):
     return meta.get("RobloxVersion", path), values, meta.get("GeneratedAt", "")
 
 
+def looks_like_text(value):
+    """True if the 4 bytes of an int32 are all printable ASCII, i.e. a string flag read as an int."""
+    return all(0x20 <= b <= 0x7E for b in (value & 0xFFFFFFFF).to_bytes(4, "little"))
+
+
+def family(name):
+    """First CamelCase word of a flag name ("AvatarChatSubsession..." -> "Avatar")."""
+    match = re.match(r"[A-Z]+(?=[A-Z][a-z])|[A-Z][a-z0-9]*|[a-z0-9]+", name)
+    return match.group(0) if match else name
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dumps", nargs="+", help="FFlags.json files, ideally oldest to newest")
     ap.add_argument("--min-versions", type=int, default=0,
                     help="minimum dumps a flag must be stable in (default: all of them)")
     ap.add_argument("--top", type=int, default=15, help="how many candidates to list (default 15)")
+    ap.add_argument("--keep-text-like", action="store_true",
+                    help="do not drop values whose 4 bytes are printable ASCII (string flags read as int)")
     args = ap.parse_args()
 
     paths = []
@@ -61,6 +80,7 @@ def main():
 
     names = set().union(*(set(v) for _, v in dumps))
     rows = []
+    text_like = 0
     for name in names:
         seen = [v[name] for _, v in dumps if name in v]
         if len(seen) < need:
@@ -68,7 +88,11 @@ def main():
         value, count = Counter(seen).most_common(1)[0]
         if count < need or value in (0, 1, -1):
             continue
-        rows.append((-count, value_freq.get(value, 0), name, value, count))
+        if looks_like_text(value) and not args.keep_text_like:
+            text_like += 1
+            continue
+        # sort key: most stable, rarest value, then prefer values that are not tiny (|v| < 100), then name
+        rows.append((-count, value_freq.get(value, 0), abs(value) < 100, name, value, count))
 
     rows.sort()
     if not rows:
@@ -76,13 +100,27 @@ def main():
 
     print(f"{len(dumps)} dumps: " + ", ".join(version for version, _ in dumps))
     print(f"{'flag':<55} {'value':>12} {'stable in':>10} {'same value in dump':>19}")
-    for _, freq, name, value, count in rows[: args.top]:
+    for _, freq, _, name, value, count in rows[: args.top]:
         print(f"{name:<55} {value:>12} {count:>5}/{len(dumps):<4} {freq:>19}")
+    print(f"\n{len(rows)} candidates; {text_like} dropped as text-like (string flags read as int).")
 
-    best = rows[:3]
-    print("\nSuggested arguments:")
-    print("  " + " ".join(f"--anchor {name}={value}" for _, _, name, value, _ in best))
+    best, used = [], set()
+    for row in rows:
+        fam = family(row[3])
+        if fam in used:
+            continue
+        used.add(fam)
+        best.append(row)
+        if len(best) == 4:
+            break
+    print("\nSuggested arguments (<= 4, different name families):")
+    print("  " + " ".join(f"--anchor {name}={value}" for _, _, _, name, value, _ in best))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:  # e.g. piped into `head` / `grep -q`: stop quietly
+        import os
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
