@@ -56,6 +56,9 @@ def main():
     ap.add_argument("--min-versions", type=int, default=0,
                     help="minimum dumps a flag must be stable in (default: all of them)")
     ap.add_argument("--top", type=int, default=15, help="how many candidates to list (default 15)")
+    ap.add_argument("--show", nargs="+", metavar="FLAG",
+                    help="print the value of these flags in every dump (put it last on the command line), "
+                         "to see which anchor changed and when")
     ap.add_argument("--keep-text-like", action="store_true",
                     help="do not drop values whose 4 bytes are printable ASCII (string flags read as int)")
     args = ap.parse_args()
@@ -72,6 +75,16 @@ def main():
     dumps = [(version, values) for version, values, _ in loaded]
     if len(dumps) < 2:
         sys.exit("Need at least 2 dumps from different Roblox versions to judge stability.")
+    if args.show:
+        labels = [version.replace("version-", "")[:10] for version, _ in dumps]
+        print(f"{'flag':<50} " + " ".join(f"{label:>12}" for label in labels))
+        for name in args.show:
+            cells = [str(values[name]) if name in values else "-" for _, values in dumps]
+            seen = {c for c in cells if c != "-"}
+            note = "" if len(seen) <= 1 and "-" not in cells else "   <- changed or missing"
+            print(f"{name:<50} " + " ".join(f"{c:>12}" for c in cells) + note)
+        return
+
     need = args.min_versions or len(dumps)
 
     # How common is each value inside the newest dump? (rarer = safer anchor)
